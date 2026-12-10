@@ -140,6 +140,7 @@ class DeepSeekV3ToolParser(ToolParser):
         tool_call_portion: str | None,
         tool_start_count: int,
         tool_started_in_current_delta: bool,
+        earlier_tool_call_portions: list[str] | None = None,
     ) -> tuple[bool, DeltaMessage | None]:
         """Send whatever a closing call has not streamed yet.
 
@@ -147,9 +148,12 @@ class DeepSeekV3ToolParser(ToolParser):
         name or arguments, the closing branch is reached before the name
         or arguments were ever streamed. Parse the complete call from
         `tool_call_portion` and emit the missing name and/or arguments
-        instead of dropping the call. Returns (False, None) when the
-        portion cannot be parsed or the streamed state does not line up
-        with it, so the caller falls back to the existing logic.
+        instead of dropping the call. `earlier_tool_call_portions` holds
+        the portions of any calls before this one that end in the same
+        delta; their unstreamed remainders are flushed first, before the
+        cursor moves to this call. Returns (False, None) when a portion
+        cannot be parsed or the streamed state does not line up with it,
+        so the caller falls back to the existing logic.
         """
         if not tool_call_portion:
             return False, None
@@ -157,6 +161,70 @@ class DeepSeekV3ToolParser(ToolParser):
         if not matches:
             return False, None
         _, tool_name, tool_args = matches.groups()
+
+        flushed_calls: list[DeltaToolCall] = []
+        if (
+            earlier_tool_call_portions
+            and tool_started_in_current_delta
+            and self.current_tool_id < tool_start_count - 1
+        ):
+            # This delta also ends the call(s) the cursor is still on,
+            # and the cursor is about to move past them to the closing
+            # call. Flush whatever they have not streamed yet, or their
+            # arguments stay truncated at the prefix streamed before
+            # this delta. Validate every portion before mutating state.
+            pending: list[tuple[int, str, str, str, bool]] = []
+            for offset, portion in enumerate(earlier_tool_call_portions):
+                idx = self.current_tool_id + offset
+                earlier_matches = self.stream_tool_call_portion_regex.match(portion)
+                if not earlier_matches:
+                    return False, None
+                _, earlier_name, earlier_args = earlier_matches.groups()
+                streamed = (
+                    self.streamed_args_for_tool[idx]
+                    if idx < len(self.streamed_args_for_tool)
+                    else ""
+                )
+                if streamed and not earlier_args.startswith(streamed):
+                    return False, None
+                name_sent = idx == self.current_tool_id and (
+                    self.current_tool_name_sent
+                )
+                if not name_sent and not earlier_name:
+                    return False, None
+                pending.append((idx, earlier_name, earlier_args, streamed, name_sent))
+            for idx, earlier_name, earlier_args, streamed, name_sent in pending:
+                remaining_args = earlier_args[len(streamed) :]
+                while len(self.streamed_args_for_tool) <= idx:
+                    self.streamed_args_for_tool.append("")
+                self.streamed_args_for_tool[idx] = earlier_args
+                while len(self.prev_tool_call_arr) <= idx:
+                    self.prev_tool_call_arr.append({})
+                self.prev_tool_call_arr[idx] = {
+                    "name": earlier_name,
+                    "arguments": earlier_args,
+                }
+                if not name_sent:
+                    flushed_calls.append(
+                        DeltaToolCall(
+                            index=idx,
+                            type="function",
+                            id=make_tool_call_id(),
+                            function=DeltaFunctionCall(
+                                name=earlier_name,
+                                arguments=remaining_args or None,
+                            ).model_dump(exclude_none=True),
+                        )
+                    )
+                elif remaining_args:
+                    flushed_calls.append(
+                        DeltaToolCall(
+                            index=idx,
+                            function=DeltaFunctionCall(
+                                arguments=remaining_args
+                            ).model_dump(exclude_none=True),
+                        )
+                    )
 
         # The begin and end tags may have arrived in the same delta, in
         # which case the "starting a new tool call" branch never ran.
@@ -191,28 +259,26 @@ class DeepSeekV3ToolParser(ToolParser):
 
         if not self.current_tool_name_sent:
             self.current_tool_name_sent = True
-            return True, DeltaMessage(
-                tool_calls=[
-                    DeltaToolCall(
-                        index=self.current_tool_id,
-                        type="function",
-                        id=make_tool_call_id(),
-                        function=DeltaFunctionCall(
-                            name=tool_name, arguments=remaining_args or None
-                        ).model_dump(exclude_none=True),
-                    )
-                ]
+            flushed_calls.append(
+                DeltaToolCall(
+                    index=self.current_tool_id,
+                    type="function",
+                    id=make_tool_call_id(),
+                    function=DeltaFunctionCall(
+                        name=tool_name, arguments=remaining_args or None
+                    ).model_dump(exclude_none=True),
+                )
             )
-        return True, DeltaMessage(
-            tool_calls=[
+        else:
+            flushed_calls.append(
                 DeltaToolCall(
                     index=self.current_tool_id,
                     function=DeltaFunctionCall(arguments=remaining_args).model_dump(
                         exclude_none=True
                     ),
                 )
-            ]
-        )
+            )
+        return True, DeltaMessage(tool_calls=flushed_calls)
 
     def extract_tool_calls_streaming(
         self,
@@ -302,10 +368,24 @@ class DeepSeekV3ToolParser(ToolParser):
                 cur_tool_start_count == cur_tool_end_count
                 and cur_tool_end_count >= prev_tool_end_count
             ):
+                # This delta may end more than one call: the portions of
+                # the calls it ends before the last one are needed to
+                # flush their unstreamed remainders first.
+                earlier_portions: list[str] = []
+                if cur_tool_end_count - prev_tool_end_count > 1:
+                    segments = current_text.split(self.tool_call_start_token)
+                    for ordinal in range(prev_tool_end_count, cur_tool_end_count - 1):
+                        if ordinal + 1 < len(segments):
+                            earlier_portions.append(
+                                segments[ordinal + 1]
+                                .split(self.tool_call_end_token)[0]
+                                .rstrip()
+                            )
                 handled, flush = self._flush_closed_tool_call(
                     tool_call_portion,
                     cur_tool_start_count,
                     cur_tool_start_count > prev_tool_start_count,
+                    earlier_portions,
                 )
                 if handled:
                     return flush
